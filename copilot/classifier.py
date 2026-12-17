@@ -12,6 +12,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
+import time
 from functools import lru_cache
 from pathlib import Path
 from typing import Iterable
@@ -38,14 +40,26 @@ class ClauseClassifier:
         self.max_length: int = int(meta.get("max_length", 384))
         self.name: str = f"local-onnx ({meta.get('base_model', 'distilbert')})"
 
-    def score_texts(self, texts: list[str], batch_size: int = 4) -> list[dict[str, float]]:
-        """Return per-category probabilities for each text."""
+    def score_texts(
+        self,
+        texts: list[str],
+        batch_size: int = 4,
+        stop_event: threading.Event | None = None,
+        deadline: float | None = None,
+    ) -> list[dict[str, float]]:
+        """Return per-category probabilities for each text (stops early if stop_event/deadline fires)."""
         import numpy as np
 
         if not texts:
             return []
         results: list[dict[str, float]] = []
         for start in range(0, len(texts), batch_size):
+            if stop_event is not None and stop_event.is_set():
+                log.info("local ONNX stopped after %d/%d clauses (hosted AI finished)", len(results), len(texts))
+                break
+            if deadline is not None and time.monotonic() >= deadline:
+                log.info("local ONNX hit time cap after %d/%d clauses", len(results), len(texts))
+                break
             batch = texts[start : start + batch_size]
             encs = (
                 self._tokenizer.encode_batch(batch)
@@ -77,12 +91,22 @@ class ClauseClassifier:
                 })
         return results
 
-    def predict(self, clauses: Iterable[Clause], threshold_override: float | None = None) -> list[dict]:
+    def predict(
+        self,
+        clauses: Iterable[Clause],
+        threshold_override: float | None = None,
+        stop_event: threading.Event | None = None,
+        deadline: float | None = None,
+    ) -> list[dict]:
         """Return flagged (clause_id, category, confidence, quote) hits above threshold."""
         clause_list = list(clauses)
         if not clause_list:
             return []
-        scores = self.score_texts([c.text for c in clause_list])
+        scores = self.score_texts(
+            [c.text for c in clause_list],
+            stop_event=stop_event,
+            deadline=deadline,
+        )
         hits: list[dict] = []
         for c, prob_map in zip(clause_list, scores):
             for cat, prob in prob_map.items():

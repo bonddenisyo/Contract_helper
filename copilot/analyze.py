@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import difflib
+import inspect
 import logging
 import os
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from concurrent.futures import TimeoutError as FuturesTimeout
@@ -20,6 +22,7 @@ from .taxonomy import CATEGORIES, HIGH_STAKES, ROLES
 
 log = logging.getLogger("copilot.analyze")
 REVIEW_TIME_LIMIT = float(os.environ.get("REVIEW_TIME_LIMIT", "180"))  # seconds for reading all parts
+CLASSIFIER_TIME_LIMIT = float(os.environ.get("CLASSIFIER_TIME_LIMIT", "45"))  # max seconds for local ONNX in augment mode
 PARALLEL_CALLS = int(os.environ.get("PARALLEL_CALLS", "6"))
 OVERVIEW_TIMEOUT = 45  # seconds for the final overview call
 MAX_CHARS_PER_CALL = 12000  # smaller parts keep each answer well inside the output budget
@@ -215,6 +218,17 @@ def _classifier_flag(h: dict) -> dict:
     }
 
 
+def _run_classifier_predict(classifier, clauses: list[Clause], stop_event=None, deadline=None) -> list[dict]:
+    """Call classifier.predict(), passing stop_event/deadline when supported."""
+    params = inspect.signature(classifier.predict).parameters
+    kw = {}
+    if "stop_event" in params and stop_event is not None:
+        kw["stop_event"] = stop_event
+    if "deadline" in params and deadline is not None:
+        kw["deadline"] = deadline
+    return classifier.predict(clauses, **kw)
+
+
 def analyze(text: str, role: str = "tenant", extra_terms: list[str] | None = None,
             providers: list[Provider] | None = None, demo: bool | None = None,
             progress=None, classifier: ClauseClassifier | None = None,
@@ -232,13 +246,14 @@ def analyze(text: str, role: str = "tenant", extra_terms: list[str] | None = Non
     if classifier is None and os.environ.get("USE_LOCAL_CLASSIFIER", "").strip() in ("1", "true", "yes"):
         classifier = load_classifier()
     mode = (classifier_mode or os.environ.get("CLASSIFIER_MODE", "augment")).strip().lower()
-    clf_hits: list[dict] = classifier.predict(clauses) if classifier is not None else []
+    clf_hits: list[dict] = []
 
     providers = available_providers() if providers is None else providers
     if demo is None:
         demo = (not providers) and not (classifier is not None and mode == "only")
 
     if classifier is not None and mode == "only":
+        clf_hits = _run_classifier_predict(classifier, clauses)
         flags = [_classifier_flag(h) for h in clf_hits]
         summary = None
         prov_name = "classifier"
@@ -252,12 +267,21 @@ def analyze(text: str, role: str = "tenant", extra_terms: list[str] | None = Non
         system = SYSTEM_PROMPT.format(role=ROLES.get(role, role), categories=cat_lines)
         flags, summaries, used = [], [], None
         llm_clauses = clauses
+        clf_pool, clf_future, clf_stop = None, None, None
         if classifier is not None and mode == "triage":
+            clf_hits = _run_classifier_predict(classifier, clauses)
             keep_ids = classifier.candidate_clause_ids(clauses, min_prob=triage_min_prob) | {
                 h["clause_id"] for h in hits
             }
             llm_clauses = [c for c in clauses if c.id in keep_ids]
             log.info("triage kept %d of %d clauses for hosted AI", len(llm_clauses), len(clauses))
+        elif classifier is not None and mode == "augment":
+            # Run local ONNX in parallel while waiting on Cloudflare (stops when Cloudflare finishes
+            # or CLASSIFIER_TIME_LIMIT is reached, so small CPUs never hang on long leases).
+            clf_stop = threading.Event()
+            clf_deadline = time.monotonic() + CLASSIFIER_TIME_LIMIT
+            clf_pool = ThreadPoolExecutor(max_workers=1)
+            clf_future = clf_pool.submit(_run_classifier_predict, classifier, clauses, clf_stop, clf_deadline)
         chunks = _chunks(llm_clauses)
         total_chars = sum(len(c.text) for c in llm_clauses)
         log.info("review: %d clauses (%d to AI), %d chars, %d parts",
@@ -307,6 +331,14 @@ def analyze(text: str, role: str = "tenant", extra_terms: list[str] | None = Non
                 log.info("review hit the %ss time limit", REVIEW_TIME_LIMIT)
             finally:
                 pool.shutdown(wait=False, cancel_futures=True)
+        if clf_future is not None and clf_stop is not None and clf_pool is not None:
+            clf_stop.set()
+            try:
+                clf_hits = clf_future.result(timeout=5.0)
+            except Exception as e:
+                log.info("background local ONNX did not finish cleanly: %s", e)
+            finally:
+                clf_pool.shutdown(wait=False, cancel_futures=True)
         failed.sort(key=lambda cid: int(cid[1:]))
         summaries = [t for _, t in sorted(summaries)]
         if failed and len(failed) == len(llm_clauses):

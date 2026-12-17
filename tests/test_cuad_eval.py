@@ -183,3 +183,53 @@ def test_classifier_only_and_hybrid_triage_modes():
     assert rev.provider == "classifier"
     assert len(rev.by_route("lawyer")) == 1
     assert rev.by_route("lawyer")[0]["category"] == "non_compete"
+
+
+def test_augment_mode_runs_classifier_in_parallel_and_stops_when_ai_finishes():
+    import time as _t
+    from copilot.analyze import analyze
+
+    stopped_early = {"flag": False}
+
+    class SlowStoppableClassifier:
+        name = "slow-onnx"
+
+        def predict(self, clauses, stop_event=None, deadline=None):
+            hits = []
+            for i, c in enumerate(clauses):
+                if stop_event is not None and stop_event.is_set():
+                    stopped_early["flag"] = True
+                    break
+                if i == 0:
+                    hits.append({
+                        "clause_id": c.id,
+                        "category": "non_compete",
+                        "confidence": 0.93,
+                        "quote": c.text[:100],
+                    })
+                _t.sleep(0.05)
+            return hits
+
+    class FastProvider(llm.Provider):
+        def chat(self, system, user, **kw):
+            if "overview" in system:
+                return json.dumps({"overview": "Short summary."})
+            _t.sleep(0.08)
+            return json.dumps({"summary": "ok", "flags": []})
+
+    clauses_text = "\n\n".join(
+        [f"1. Non-Compete. Contractor shall not compete with Client."]
+        + [f"{i}. Clause {i}. Routine clause text here." for i in range(2, 40)]
+    )
+    t0 = _t.monotonic()
+    rev = analyze(
+        clauses_text,
+        role="freelancer",
+        providers=[FastProvider("cloudflare", "", "", "llama", "test")],
+        classifier=SlowStoppableClassifier(),
+        classifier_mode="augment",
+    )
+    elapsed = _t.monotonic() - t0
+    assert stopped_early["flag"] is True, "background ONNX must stop once hosted AI finishes"
+    assert elapsed < 1.0, f"should not wait for all 40 slow batches (took {elapsed:.2f}s)"
+    assert any(f["source"] == "classifier" and f["category"] == "non_compete" for f in rev.flags)
