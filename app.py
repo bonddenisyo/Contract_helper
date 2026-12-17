@@ -4,7 +4,6 @@ Run:  streamlit run app.py
 """
 from __future__ import annotations
 
-import hmac
 import json
 import logging
 import os
@@ -24,7 +23,7 @@ from copilot.classifier import load_classifier
 from copilot.handoff import lawyer_docx, lawyer_summary
 from copilot.llm import ProviderError, available_providers
 from copilot.parsing import extract_text
-from copilot.store import connect, decision_stats, recent, record_decision, reviews_today, save_review
+from copilot.store import connect, record_decision, reviews_today, save_review
 from copilot.taxonomy import CATEGORIES, ROLES
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
@@ -45,7 +44,6 @@ ROUTE_BADGE = {"lawyer": "🔴 Ask a lawyer", "review": "🟡 Your decision", "i
 RISK_BADGE = {"high": "High risk", "medium": "Medium risk", "low": "Low risk"}
 
 # Public-deployment guardrails (set as environment variables on the host).
-ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")        # set it to hide the audit log from visitors
 SESSION_LIMIT = int(os.environ.get("MAX_REVIEWS_PER_SESSION", "5"))
 DAILY_LIMIT = int(os.environ.get("DAILY_REVIEW_LIMIT", "100"))  # protects your free-tier AI quota
 
@@ -66,7 +64,6 @@ ss = st.session_state
 ss.setdefault("review", None)
 ss.setdefault("decisions", {})
 ss.setdefault("reviews_run", 0)
-ss.setdefault("is_admin", not ADMIN_PASSWORD)
 
 # ---------- Sidebar ----------
 with st.sidebar:
@@ -83,34 +80,7 @@ with st.sidebar:
         st.caption("If the first provider hits its free limit, the next one is used.")
     else:
         st.warning("Demo mode: no AI key found. Keyword rules only. See README to add a free key.")
-    page = st.radio("Page", ["Review a contract", "Audit log"], label_visibility="collapsed")
     st.caption("Built as a portfolio project. Your contract is never saved.")
-
-# ---------- Audit log (admin only on a public deployment) ----------
-if page == "Audit log":
-    st.title("Audit log")
-    if not ss.is_admin:
-        pw = st.text_input("Admin password", type="password")
-        if pw and hmac.compare_digest(pw, ADMIN_PASSWORD):
-            ss.is_admin = True
-            st.rerun()
-        elif pw:
-            st.error("Wrong password.")
-        st.stop()
-    st.caption("Anonymous statistics only: what kinds of clauses were flagged, where they were routed, and what people decided. No contract text is stored.")
-    rows = recent(con)
-    if rows:
-        st.dataframe(rows, width="stretch")
-    else:
-        st.info("No reviews yet.")
-    st.subheader("Human agreement by category")
-    st.caption("'concern' = the person agreed with the flag. 'dismissed' = they disagreed. Use this to tune prompts and rules.")
-    stats = decision_stats(con)
-    if stats:
-        st.dataframe([{"category": c, **d} for c, d in stats.items()], width="stretch")
-    else:
-        st.info("No decisions recorded yet.")
-    st.stop()
 
 # ---------- Step 1: input ----------
 st.title("Review a contract")
