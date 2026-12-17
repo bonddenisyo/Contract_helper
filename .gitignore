@@ -1,0 +1,25 @@
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+
+# Private local test contracts (never commit real leases)
+evals/real_docs/
+*.pdf
+*.docx
+
+# Python & virtual environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local trained model weights (use Colab/HF download instead of committing binaries)
+models/
+
+# Local SQLite databases and OS files
+*.db
+*.sqlite
+*.sqlite3
+.DS_Store

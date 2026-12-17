@@ -20,6 +20,7 @@ except ImportError:
     pass
 
 from copilot.analyze import analyze
+from copilot.classifier import load_classifier
 from copilot.handoff import lawyer_docx, lawyer_summary
 from copilot.llm import ProviderError, available_providers
 from copilot.parsing import extract_text
@@ -64,8 +65,13 @@ with st.sidebar:
     st.header("Contract Copilot")
     st.caption("Flags risky clauses in plain language. **Not legal advice.** You make every decision.")
     providers = available_providers()
+    clf = load_classifier() if os.environ.get("USE_LOCAL_CLASSIFIER", "").strip() in ("1", "true", "yes") else None
     if providers:
-        st.success("AI: " + " → ".join(p.name for p in providers))
+        badge = " → ".join(p.name for p in providers)
+        if clf is not None:
+            ver = clf.meta.get("version", "v2")
+            badge += f" + local ONNX ({ver})"
+        st.success("AI: " + badge)
         st.caption("If the first provider hits its free limit, the next one is used.")
     else:
         st.warning("Demo mode: no AI key found. Keyword rules only. See README to add a free key.")

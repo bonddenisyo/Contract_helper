@@ -1,0 +1,17 @@
+.git
+.env
+.env.*
+.venv
+venv
+models
+contract-copilot
+training
+evals/real_docs
+__pycache__
+*.py[cod]
+.pytest_cache
+*.db
+*.sqlite
+*.pdf
+*.docx
+.DS_Store

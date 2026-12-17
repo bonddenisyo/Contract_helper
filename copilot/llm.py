@@ -111,7 +111,7 @@ def available_providers() -> list[Provider]:
             "cloudflare",
             f"https://api.cloudflare.com/client/v4/accounts/{env('CLOUDFLARE_ACCOUNT_ID')}/ai/v1",
             env("CLOUDFLARE_API_TOKEN", ""),
-            env("CLOUDFLARE_MODEL", "@cf/openai/gpt-oss-120b"),
+            env("CLOUDFLARE_MODEL", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"),
             "Cloudflare Workers AI: not used for training.",
         )
     if env("GEMINI_API_KEY"):

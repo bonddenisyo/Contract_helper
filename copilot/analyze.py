@@ -11,6 +11,7 @@ import re
 from dataclasses import dataclass, field
 
 from .clauses import Clause, split_clauses
+from .classifier import ClauseClassifier, load_classifier
 from .llm import DEMO, Provider, ProviderError, available_providers, chat_with_fallback, parse_json
 from .policy import route
 from .redact import Redaction, redact
@@ -25,15 +26,23 @@ MAX_CHARS_PER_CALL = 12000  # smaller parts keep each answer well inside the out
 RISKS = ("low", "medium", "high")
 
 SYSTEM_PROMPT = """You review contracts for {role}. You are not a lawyer and you do not give legal advice.
-Your job: find clauses that carry meaningful risk or are unusual/unfavourable for the signer, and explain them in plain language.
+Your job: catch every clause that creates meaningful risk, restrictions, or binding obligations in the categories below, and explain each in plain language. Missing a real risk is worse than flagging a borderline clause.
 
 Rules:
-- Only flag clauses that a careful friend with legal knowledge would point out. Do not flag standard, balanced boilerplate.
+- Flag any clause that triggers one of the categories below, including:
+  * uncapped liability OR exceptions/carve-outs excluded from a liability cap (e.g. breaches of confidentiality, IP, or indemnity excluded from the cap) -> "uncapped_liability"
+  * any non-compete or restriction on competing products, services, or business -> "non_compete"
+  * any transfer, assignment, or sole-ownership grant of IP, inventions, or work product -> "ip_assignment"
+  * any automatic renewal or notice window required to stop renewal -> "auto_renewal"
+  * any right to terminate without cause / for convenience -> "termination"
+- If a clause is mutual or relatively balanced (e.g. mutual 30-day auto-renewal or mutual termination for convenience), still flag it with "risk": "low" rather than omitting it.
+- Do NOT flag purely neutral clauses that do not trigger a category (e.g. definitions, effective dates, notices, severability, general service descriptions, or standard mutual termination for uncured material breach).
 - "quote" must be copied EXACTLY from the clause text (max 30 words). Never paraphrase inside "quote".
 - "confidence" (0-1) is how sure you are the clause really carries this risk. Be honest; use <0.6 when the wording is ambiguous.
 - "suggestion" is a short, polite change the signer could ask for.
 - Placeholders like [EMAIL_1] or [NAME_1] are hidden personal data; ignore them.
-- Use these categories only: {categories}
+- Use ONLY these category keys:
+{categories}
 
 Reply with JSON only:
 {{"flags":[{{"clause_id":"C3","category":"auto_renewal","risk":"low|medium|high","confidence":0.85,"quote":"...","explanation":"...","suggestion":"..."}}],
@@ -190,9 +199,26 @@ def _overview(summaries: list[str], flags: list[dict], role: str, providers: lis
     return _fallback_overview(flags)
 
 
+def _classifier_flag(h: dict) -> dict:
+    cat = h["category"]
+    conf = h.get("confidence", 0.5)
+    return {
+        "clause_id": h["clause_id"],
+        "category": cat,
+        "risk": "high" if cat in HIGH_STAKES else "medium",
+        "confidence": conf,
+        "quote": h["quote"],
+        "explanation": f"Local fine-tuned classifier matched ({conf:.0%}): {CATEGORIES[cat]}.",
+        "suggestion": "Review this clause carefully or ask for it to be narrowed or made mutual.",
+        "source": "classifier",
+        "verified": True,
+    }
+
+
 def analyze(text: str, role: str = "tenant", extra_terms: list[str] | None = None,
             providers: list[Provider] | None = None, demo: bool | None = None,
-            progress=None) -> Review:
+            progress=None, classifier: ClauseClassifier | None = None,
+            classifier_mode: str | None = None, triage_min_prob: float = 0.25) -> Review:
     """progress(done, total) is called as contract parts finish, for a progress bar."""
     red = redact(text, extra_terms)
     clauses = split_clauses(red.text)
@@ -203,19 +229,39 @@ def analyze(text: str, role: str = "tenant", extra_terms: list[str] | None = Non
     warnings: list[str] = []
     failed: list[str] = []
 
+    if classifier is None and os.environ.get("USE_LOCAL_CLASSIFIER", "").strip() in ("1", "true", "yes"):
+        classifier = load_classifier()
+    mode = (classifier_mode or os.environ.get("CLASSIFIER_MODE", "augment")).strip().lower()
+    clf_hits: list[dict] = classifier.predict(clauses) if classifier is not None else []
+
     providers = available_providers() if providers is None else providers
     if demo is None:
-        demo = not providers
+        demo = (not providers) and not (classifier is not None and mode == "only")
 
-    if demo:
+    if classifier is not None and mode == "only":
+        flags = [_classifier_flag(h) for h in clf_hits]
+        summary = None
+        prov_name = "classifier"
+        model = classifier.name
+        privacy = "Local fine-tuned ONNX classifier: nothing leaves your server."
+    elif demo:
         flags, summary = _demo_flags(clauses, hits)
         prov_name, model, privacy = DEMO, "keyword rules", "Demo mode: nothing leaves your computer."
     else:
-        system = SYSTEM_PROMPT.format(role=ROLES.get(role, role), categories=", ".join(CATEGORIES))
+        cat_lines = "\n".join(f"- {k}: {v}" for k, v in CATEGORIES.items())
+        system = SYSTEM_PROMPT.format(role=ROLES.get(role, role), categories=cat_lines)
         flags, summaries, used = [], [], None
-        chunks = _chunks(clauses)
-        total_chars = sum(len(c.text) for c in clauses)
-        log.info("review: %d clauses, %d chars, %d parts", len(clauses), total_chars, len(chunks))
+        llm_clauses = clauses
+        if classifier is not None and mode == "triage":
+            keep_ids = classifier.candidate_clause_ids(clauses, min_prob=triage_min_prob) | {
+                h["clause_id"] for h in hits
+            }
+            llm_clauses = [c for c in clauses if c.id in keep_ids]
+            log.info("triage kept %d of %d clauses for hosted AI", len(llm_clauses), len(clauses))
+        chunks = _chunks(llm_clauses)
+        total_chars = sum(len(c.text) for c in llm_clauses)
+        log.info("review: %d clauses (%d to AI), %d chars, %d parts",
+                 len(clauses), len(llm_clauses), total_chars, len(chunks))
 
         def ask(chunk: list[Clause]):
             user = "\n\n".join(f"[{c.id}]\n{c.text}" for c in chunk)
@@ -228,41 +274,42 @@ def analyze(text: str, role: str = "tenant", extra_terms: list[str] | None = Non
                     log.info("part failed (attempt %d): %s", attempt + 1, str(e)[:200])
             return None, None
 
-        # Parts run in parallel, and the whole review has a time limit, so a slow or stuck
-        # request can't keep the user waiting for minutes.
-        deadline = time.monotonic() + REVIEW_TIME_LIMIT
-        pool = ThreadPoolExecutor(max_workers=PARALLEL_CALLS)
-        futures = {pool.submit(ask, ch): ch for ch in chunks}
-        done_count = 0
-        if progress:
-            progress(0, len(chunks))
-        try:
-            for fut in as_completed(futures, timeout=max(1.0, deadline - time.monotonic())):
-                data, prov = fut.result()
-                done_count += 1
-                if progress:
-                    progress(done_count, len(chunks))
-                if data is None:
-                    failed.extend(c.id for c in futures[fut])
-                    continue
-                used = used or prov
-                for f in data.get("flags", []):
-                    cf = _clean_flag(f, ids) if isinstance(f, dict) else None
-                    if cf:
-                        flags.append(cf)
-                if data.get("summary"):
-                    summaries.append((chunks.index(futures[fut]), str(data["summary"])))
-        except FuturesTimeout:
-            for fut, ch in futures.items():
-                if not fut.done():
-                    failed.extend(c.id for c in ch)
-            warnings.append("The AI took too long on part of this contract.")
-            log.info("review hit the %ss time limit", REVIEW_TIME_LIMIT)
-        finally:
-            pool.shutdown(wait=False, cancel_futures=True)
+        if chunks:
+            # Parts run in parallel, and the whole review has a time limit, so a slow or stuck
+            # request can't keep the user waiting for minutes.
+            deadline = time.monotonic() + REVIEW_TIME_LIMIT
+            pool = ThreadPoolExecutor(max_workers=PARALLEL_CALLS)
+            futures = {pool.submit(ask, ch): ch for ch in chunks}
+            done_count = 0
+            if progress:
+                progress(0, len(chunks))
+            try:
+                for fut in as_completed(futures, timeout=max(1.0, deadline - time.monotonic())):
+                    data, prov = fut.result()
+                    done_count += 1
+                    if progress:
+                        progress(done_count, len(chunks))
+                    if data is None:
+                        failed.extend(c.id for c in futures[fut])
+                        continue
+                    used = used or prov
+                    for f in data.get("flags", []):
+                        cf = _clean_flag(f, ids) if isinstance(f, dict) else None
+                        if cf:
+                            flags.append(cf)
+                    if data.get("summary"):
+                        summaries.append((chunks.index(futures[fut]), str(data["summary"])))
+            except FuturesTimeout:
+                for fut, ch in futures.items():
+                    if not fut.done():
+                        failed.extend(c.id for c in ch)
+                warnings.append("The AI took too long on part of this contract.")
+                log.info("review hit the %ss time limit", REVIEW_TIME_LIMIT)
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
         failed.sort(key=lambda cid: int(cid[1:]))
         summaries = [t for _, t in sorted(summaries)]
-        if failed and len(failed) == len(clauses):
+        if failed and len(failed) == len(llm_clauses):
             warnings.append("The AI couldn't analyze this contract, so the results below come from the "
                             "keyword safety rules only. Please try again in a few minutes.")
         elif failed:
@@ -278,7 +325,21 @@ def analyze(text: str, role: str = "tenant", extra_terms: list[str] | None = Non
     # Verify every quote against the clause it claims to come from.
     by_id = {c.id: c for c in clauses}
     for f in flags:
-        f["verified"] = verify_quote(f["quote"], by_id[f["clause_id"]].text)
+        if f.get("source") != "classifier":
+            f["verified"] = verify_quote(f["quote"], by_id[f["clause_id"]].text)
+
+    # Merge local fine-tuned classifier hits (if running in hybrid mode alongside hosted AI).
+    if classifier is not None and mode != "only" and not demo:
+        covered_clf = {(f["clause_id"], f["category"]) for f in flags}
+        for h in clf_hits:
+            key = (h["clause_id"], h["category"])
+            if key in covered_clf:
+                for f in flags:
+                    if (f["clause_id"], f["category"]) == key and f["source"] == "model":
+                        f["source"] = "model+classifier"
+                continue
+            flags.append(_classifier_flag(h))
+            covered_clf.add(key)
 
     # Safety net: rule hits the model did not cover become review items.
     covered = {(f["clause_id"], f["category"]) for f in flags}
@@ -291,7 +352,9 @@ def analyze(text: str, role: str = "tenant", extra_terms: list[str] | None = Non
                     f["source"] = "model+rules"
             continue
         if h["clause_id"] in covered_clauses:
-            continue  # model flagged the clause under another category; good enough
+            continue  # model or classifier flagged the clause under another category; good enough
+        if classifier is not None and mode == "only":
+            continue  # pure classifier benchmark mode should not mix in keyword rules
         flags.append({
             "clause_id": h["clause_id"], "category": h["category"], "risk": "medium", "confidence": None,
             "quote": _sentence_with(by_id[h["clause_id"]].text, h["match"]),
@@ -308,6 +371,9 @@ def analyze(text: str, role: str = "tenant", extra_terms: list[str] | None = Non
         f["route"], f["route_reason"] = route(f)
 
     if summary is None:
-        summary = _overview(summaries, flags, role, providers)
+        if classifier is not None and mode == "only":
+            summary = _fallback_overview(flags)
+        else:
+            summary = _overview(summaries, flags, role, providers)
 
     return Review(clauses, red, flags, summary, prov_name, model, privacy, warnings)

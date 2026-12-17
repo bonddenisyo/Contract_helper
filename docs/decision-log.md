@@ -77,3 +77,57 @@ The keyword rules were tuned on the three synthetic contracts in `evals/dataset`
 **What happened:** The first full review of a real lease (230 clauses, with addenda) worked, but the overview was about 17 paragraphs, one per contract part glued together, and the last 28 clauses timed out.
 **Decision:** Each part now returns one sentence; a final short call turns those notes and the riskiest flags into a single 4–6 sentence overview, hard-capped at 8. If that call fails, a plain overview is built from the flags without AI. Six parts now run at once, and reading all parts gets up to 3 minutes before the remaining clauses fall back to the safety rules.
 **Trade-off:** One extra AI call per review. Very long contracts still take a few minutes on the free tier; a faster non-reasoning model is the next lever if users find the wait too long.
+
+---
+
+### D13 · Switch default model to Llama 3.3 70B and stop demoting unverified high-stakes flags (2026-12-16)
+**What happened:** A 3-run live benchmark (`evals/results/20261215-1740-benchmark.md`) comparing `gpt-oss-120b` against `@cf/meta/llama-3.3-70b-instruct-fp8-fast` on Cloudflare Workers AI exposed two major issues with the original setup:
+1. `gpt-oss-120b` had poor run-to-run stability (79% route stability, 0.61 Lawyer Jaccard), only 67% verified quotes, off-by-one clause ID drift on the lease, and took 33.8s/contract on average. By contrast, `llama-3.3-70b-instruct-fp8-fast` achieved **100% route stability (1.00 Lawyer Jaccard)**, **100% category recall**, **95% precision**, **96% verified quotes**, and was **2× faster (16.7s/contract)**.
+2. In `copilot/policy.py`, `if not verified: return "review"` (D3) ran *before* the high-stakes lawyer-handoff rule (D1). Whenever a model paraphrased a quote on an indemnification, IP assignment, or uncapped liability clause, it silently downgraded a `high`-risk `HIGH_STAKES` clause out of the lawyer handoff — causing `gpt-oss-120b` to return 0 lawyer flags on the Harbor View lease in 2 of 3 runs.
+
+**Decision:**
+- Switch the default Cloudflare model from `@cf/openai/gpt-oss-120b` to `@cf/meta/llama-3.3-70b-instruct-fp8-fast`.
+- Update `copilot/policy.py` so `high`-risk clauses in `HIGH_STAKES` categories still route to `lawyer` even when quote verification fails, with an explicit caveat in `route_reason`. Non-high-stakes or non-high-risk unverified quotes still route to `review`.
+- Update `copilot/handoff.py` to prefix unverified quotes with `[Unverified excerpt — check full clause below]` so the lawyer always sees the caveat next to the verified full clause (preserving D6).
+- Skip standing up a server-side audit database (Supabase) for v1 to keep zero-retention privacy clean and avoid unnecessary operational overhead.
+
+**Trade-off:** An unverified high-stakes flag could occasionally add an extra item to the lawyer handoff if a model mislabels a clause, but silent omission from the lawyer list is a far worse failure mode in a high-trust tool.
+
+---
+
+### D14 · External LegalBench-CUAD eval, prompt calibration (v1.1), and fine-tuned local ONNX classifier (v2) (2026-12-16)
+**Context:** Our 3 synthetic contracts were too small and circular for honest model evaluation (`demo` regex rules scored 100% because the rules were written against them). We needed an unbiased external benchmark on real lawyer-labeled contracts and wanted to test whether a small fine-tuned local model could outperform zero-shot LLMs on dense commercial legalese.
+
+**What we measured (120 unseen lawyer-labeled clauses across 5 LegalBench-CUAD tasks, 60 Yes / 60 No, zero contract overlap with training):**
+- `demo` (keyword rules): **13% Exact Recall**, 100% Precision, **0.24 F1**, 6% High-Stakes Recall, 0.0s.
+- `gpt-oss-120b` (Cloudflare): **43% Exact Recall**, 96% Precision, **0.60 F1**, 33% High-Stakes Recall, 27% verified quotes, 257.8s.
+- `llama-3.3-70b` v1 prompt: **47% Exact Recall**, 100% Precision, **0.64 F1**, 39% High-Stakes Recall, 91% verified quotes, 77.1s.
+- `llama-3.3-70b` v1.1 tuned prompt (added category definitions from `taxonomy.py` + explicit D2 recall rules): **62% Exact Recall (+15pp)**, **100% Precision**, **0.76 F1**, **61% High-Stakes Recall (+22pp)**, 82.8s.
+- **v2 Fine-tuned `distilbert-base-uncased` (66M, INT8 ONNX, 66.8 MB, CPU-only, 1,220 non-leaking CUAD rows):** **95% Exact Recall**, **97% Precision**, **0.96 F1**, **92% High-Stakes Recall**, **5.0s total on Mac CPU**, **0 Cloudflare calls**.
+
+**Out-of-domain catch (why we didn't blindly replace Llama in production):**
+When tested on our 3 synthetic contracts (including a residential lease), the CUAD-trained classifier nailed core commercial clauses (`ip_assignment` 1.00, `non_compete` 0.99, `uncapped_liability` 0.90, `auto_renewal` 0.99) **but** produced out-of-domain false positives on residential leases (e.g., flagging "30 days written notice" on rent increase as `auto_renewal`, and triggering `0.33–0.51` false alarms due to low validation thresholds `0.30–0.38` and lack of cross-task negatives).
+
+**Decision:**
+- Ship **v1.1** (`llama-3.3-70b` + tuned prompt + D13 routing fix) as the default production path for mixed/residential contracts.
+- Keep **v2 local ONNX classifier** (`copilot/classifier.py`) opt-in (`USE_LOCAL_CLASSIFIER=1`, supporting `only`, `augment`, and `triage` modes) for B2B/commercial contracts and offline evals, with Northflank fallback untouched.
+- **Next v2.1 iteration:** retrain with cross-task negatives (so termination/notice clauses teach `auto_renewal` what *not* to flag), raise confidence floor, and add real residential lease clauses before enabling the local classifier by default for tenants.
+- Keep scope explicitly **English / US-style contracts**: legal risk is jurisdiction-specific, not just translation.
+
+---
+
+### D15 · v2.1 classifier retrain fixes out-of-domain false lawyer flags; hybrid beats both models individually (2026-12-17)
+**Context:** v2.0 hit 0.96 F1 on LegalBench-CUAD but fired noisy out-of-domain false positives on unseen residential leases and SaaS contracts (including sending benign `Premises` and `Confidentiality` clauses to 🔴 *Ask a lawyer*), caused by missing neutral/cross-task negatives and low validation thresholds (`0.30–0.38`).
+
+**What we changed in v2.1 (`training/train_clause_classifier.ipynb`):**
+- Added **325 real neutral CUAD clauses** from 5 non-overlapping tasks (`effective_date`, `governing_law`, `insurance`, `audit_rights`, `warranty_duration`) labeled `0` across all 5 heads (still strictly excluding all 102 held-out test documents).
+- Added **safe cross-task negatives** (weight `0.5`, e.g. `termination` clauses teach `auto_renewal = 0`).
+- Raised the calibration floor from `0.30 → 0.55` (`TARGET_PRECISION = 0.93`) evaluated with neutral validation clauses included — resulting in clean calibrated thresholds of `0.74–0.84` (`val_micro_f1 = 0.9554`, `val_micro_precision = 0.9615`).
+
+**What we measured (`evals/results/20261217-1444-cuad.md` + unseen synthetic contracts):**
+- **Out-of-domain (3 unseen synthetic contracts):** BrightPath Freelance went from 3 false positives to **0 false positives (4/4 exact)**. Harbor View Lease dropped from 7 flags to 3; CloudLedger dropped benign `Confidentiality → uncapped_liability`. **False 🔴 Ask a lawyer flags on benign clauses dropped from 3 → 0.**
+- **In-domain LegalBench-CUAD (120 unseen clauses):**
+  - `classifier` v2.1 alone (5.0s local CPU, 0 Cloudflare calls): **83% Exact Recall**, **98% Precision** (only 1 FP), **0.90 F1**, 75% High-Stakes Recall.
+  - **`hybrid` (`v2.1 classifier + llama-3.3-70b`)**: **90% Exact Recall**, **95% Precision** (meets the ≥ 95% guardrail), **0.92 F1**, **86% High-Stakes Exact Recall (89% Any-Flag)**, **85% verified quotes**. Notably, on `ip_assignment`, `hybrid` hit **92% Exact / 100% Any-Flag** — beating both `classifier` v2.1 (58%) and `llama` v1.1 (75%) individually through true model complementarity.
+
+**Trade-off:** Adding neutral negatives and raising thresholds traded 12pp of standalone classifier recall (95% → 83%) to eliminate out-of-domain false lawyer escalations and raise precision to 98%. Pairing v2.1 with `llama-3.3-70b` in `hybrid` mode recovered recall back to 90% while keeping precision at 95% and adding plain-language explanations + lease-category coverage.

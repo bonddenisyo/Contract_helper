@@ -21,9 +21,11 @@ def _content(review, decisions: dict[str, dict], role: str) -> dict:
     clause_text = {c.id: restore(c.text) for c in review.clauses}
 
     def item(f: dict) -> dict:
+        verified = bool(f.get("verified", True))
+        raw_quote = restore(f["quote"])
         return {
             "heading": f"{f['clause_id']}: {CATEGORIES[f['category']]}",
-            "quote": restore(f["quote"]),
+            "quote": raw_quote if verified else f"[Unverified excerpt — check full clause below] {raw_quote}",
             "clause": clause_text.get(f["clause_id"], ""),
             "meaning": restore(f["explanation"]),
             "why": f["route_reason"],

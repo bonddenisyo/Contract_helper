@@ -23,7 +23,16 @@ def route(flag: dict) -> tuple[str, str]:
         return "review", "The AI couldn't analyze this clause, but a safety rule matched. Please check it yourself."
     if flag.get("source") == "rules":
         return "review", "A safety rule matched, but the AI did not flag this clause. Please check it yourself."
+    if flag.get("source") == "classifier":
+        if cat in HIGH_STAKES:
+            return "lawyer", "Local fine-tuned classifier flagged a high-stakes clause; ask a lawyer to check it."
+        return "review", "Local fine-tuned classifier flagged this clause. Please check it yourself."
     if not flag.get("verified", True):
+        if risk == "high" and cat in HIGH_STAKES:
+            return (
+                "lawyer",
+                "High-risk clause in a high-stakes category (the AI's quote could not be verified — check the original clause text).",
+            )
         return "review", "The AI's quote could not be found in the contract, so it may be wrong. Check the clause."
     if risk == "high" and cat in HIGH_STAKES:
         return "lawyer", "High-risk clause in a category the copilot never resolves on its own."

@@ -53,8 +53,22 @@ def test_routing_policy():
     assert route({**base, "category": "auto_renewal", "risk": "high", "confidence": 0.4})[0] == "lawyer"
     assert route({**base, "category": "auto_renewal", "risk": "medium", "confidence": 0.4})[0] == "review"
     assert route({**base, "category": "auto_renewal", "risk": "low"})[0] == "info"
-    assert route({**base, "category": "indemnification", "risk": "high", "verified": False})[0] == "review"
+    # High-stakes + high risk must never be silently demoted out of lawyer handoff on quote mismatch
+    r_hs, reason_hs = route({**base, "category": "indemnification", "risk": "high", "verified": False})
+    assert r_hs == "lawyer" and "could not be verified" in reason_hs
+    # Non-high-stakes or moderate-risk unverified flags still route to human review
+    assert route({**base, "category": "deposit", "risk": "high", "verified": False})[0] == "review"
+    assert route({**base, "category": "indemnification", "risk": "medium", "verified": False})[0] == "review"
     assert route({**base, "category": "deposit", "risk": "medium", "source": "rules"})[0] == "review"
+
+
+def test_cloudflare_default_model_is_llama(monkeypatch):
+    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "acc")
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "tok")
+    monkeypatch.delenv("CLOUDFLARE_MODEL", raising=False)
+    provs = llm.available_providers()
+    cf = next(p for p in provs if p.name == "cloudflare")
+    assert cf.model == "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
 
 
 def test_demo_pipeline_end_to_end(tmp_path):
@@ -244,3 +258,11 @@ def test_lawyer_handoff_docx_has_the_same_content():
     assert "Contract questions for a lawyer" in text and "lease.pdf" in text
     assert "Is this enforceable?" in text and "Lawyer's answer:" in text
     assert "[NAME_" not in text and "[EMAIL_" not in text, "the user's copy shows real values, not placeholders"
+
+
+def test_lawyer_handoff_tags_unverified_quote():
+    review = analyze(LEASE["text"], role="tenant", demo=True)
+    f = review.by_route("lawyer")[0]
+    f["verified"] = False
+    md = lawyer_summary(review, {}, "lease.pdf", "tenant")
+    assert "[Unverified excerpt — check full clause below]" in md
