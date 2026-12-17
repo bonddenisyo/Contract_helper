@@ -28,7 +28,27 @@ from copilot.taxonomy import CATEGORIES, ROLES
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
 
-st.set_page_config(page_title="Contract Copilot", page_icon="📄", layout="wide")
+FAVICON = Path(__file__).parent / "assets" / "favicon.png"
+st.set_page_config(
+    page_title="Contract Copilot",
+    page_icon=str(FAVICON) if FAVICON.is_file() else "📄",
+    layout="wide",
+    menu_items={"Get Help": None, "Report a bug": None, "About": None},
+)
+
+# Hide "Print", "Record a screencast", and the divider above them from the top-right menu
+# while keeping Rerun and Settings (Light/Dark theme).
+st.markdown(
+    """
+    <style>
+    [data-testid="stMainMenuList"] [data-testid="stMainMenuDivider"],
+    [data-testid="stMainMenuList"] [data-testid="stMainMenuDivider"] ~ * {
+        display: none !important;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
 @st.cache_data(show_spinner=False)
 def load_samples() -> dict[str, dict]:
