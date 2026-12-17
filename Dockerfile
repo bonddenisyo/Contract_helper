@@ -12,6 +12,10 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
+# Patch Streamlit's static index.html & favicon so link previews (LinkedIn, Slack, etc.)
+# show "Contract Copilot" and our custom icon instead of "Streamlit".
+RUN python scripts/patch_meta.py
+
 # Fetch the v2.1 quantized INT8 ONNX classifier (~67 MB) from GitHub Releases at build time
 # so model binaries stay out of Git history. Set MODEL_URL="" to build v1.1 without ONNX.
 ARG MODEL_URL="https://github.com/bonddenisyo/Contract_helper/releases/download/v2.1-model/cuad_classifier_v2.1.zip"
