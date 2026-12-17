@@ -47,9 +47,25 @@ class ClauseClassifier:
         results: list[dict[str, float]] = []
         for start in range(0, len(texts), batch_size):
             batch = texts[start : start + batch_size]
-            encs = self._tokenizer.encode_batch(batch)
-            input_ids = np.array([e.ids for e in encs], dtype=np.int64)
-            attention_mask = np.array([e.attention_mask for e in encs], dtype=np.int64)
+            encs = (
+                self._tokenizer.encode_batch(batch)
+                if hasattr(self._tokenizer, "encode_batch")
+                else [self._tokenizer.encode(t) for t in batch]
+            )
+            # Truncate and dynamically pad in NumPy (version-independent across tokenizers 0.20..1.x,
+            # and faster/lower-RAM on CPU than padding short clauses to max_length).
+            raw_ids: list[list[int]] = []
+            for e in encs:
+                ids = [tid for tid, m in zip(e.ids, e.attention_mask) if m]
+                if len(ids) > self.max_length:
+                    ids = ids[: self.max_length - 1] + [ids[-1]]
+                raw_ids.append(ids)
+            seq_len = max(1, max(len(ids) for ids in raw_ids))
+            input_ids = np.zeros((len(raw_ids), seq_len), dtype=np.int64)
+            attention_mask = np.zeros((len(raw_ids), seq_len), dtype=np.int64)
+            for i, ids in enumerate(raw_ids):
+                input_ids[i, : len(ids)] = ids
+                attention_mask[i, : len(ids)] = 1
             logits = self._session.run(
                 ["logits"],
                 {"input_ids": input_ids, "attention_mask": attention_mask},
@@ -114,18 +130,19 @@ def _load_cached(resolved_dir: str) -> ClauseClassifier | None:
         log.info("local classifier skipped (missing optional dependency: %s)", e)
         return None
 
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    max_len = int(meta.get("max_length", 384))
-    tok = Tokenizer.from_file(str(tok_path))
-    tok.enable_truncation(max_length=max_len)
-    tok.enable_padding(pad_id=0, pad_token="[PAD]")
-    opts = ort.SessionOptions()
-    opts.intra_op_num_threads = int(os.environ.get("ONNX_THREADS", "2"))
-    opts.inter_op_num_threads = 1
-    opts.enable_mem_pattern = True
-    sess = ort.InferenceSession(str(onnx_path), sess_options=opts, providers=["CPUExecutionProvider"])
-    log.info("loaded local ONNX classifier (%s) from %s", meta.get("version", "v2"), d)
-    return ClauseClassifier(d, sess, tok, meta)
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        tok = Tokenizer.from_file(str(tok_path))
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = int(os.environ.get("ONNX_THREADS", "2"))
+        opts.inter_op_num_threads = 1
+        opts.enable_mem_pattern = True
+        sess = ort.InferenceSession(str(onnx_path), sess_options=opts, providers=["CPUExecutionProvider"])
+        log.info("loaded local ONNX classifier (%s) from %s", meta.get("version", "v2"), d)
+        return ClauseClassifier(d, sess, tok, meta)
+    except Exception as e:
+        log.warning("local ONNX classifier failed to load; falling back to hosted AI only: %s", e)
+        return None
 
 
 def load_classifier(model_dir: Path | str | None = None) -> ClauseClassifier | None:
