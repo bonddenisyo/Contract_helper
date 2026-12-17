@@ -38,7 +38,7 @@ class ClauseClassifier:
         self.max_length: int = int(meta.get("max_length", 384))
         self.name: str = f"local-onnx ({meta.get('base_model', 'distilbert')})"
 
-    def score_texts(self, texts: list[str], batch_size: int = 16) -> list[dict[str, float]]:
+    def score_texts(self, texts: list[str], batch_size: int = 4) -> list[dict[str, float]]:
         """Return per-category probabilities for each text."""
         import numpy as np
 

@@ -31,8 +31,16 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s
 
 st.set_page_config(page_title="Contract Copilot", page_icon="📄", layout="wide")
 
-SAMPLES = {json.loads(p.read_text())["name"]: json.loads(p.read_text())
-           for p in sorted((Path(__file__).parent / "evals" / "dataset").glob("*.json"))}
+@st.cache_data(show_spinner=False)
+def load_samples() -> dict[str, dict]:
+    out = {}
+    for p in sorted((Path(__file__).parent / "evals" / "dataset").glob("*.json")):
+        d = json.loads(p.read_text())
+        out[d["name"]] = d
+    return out
+
+
+SAMPLES = load_samples()
 ROUTE_BADGE = {"lawyer": "🔴 Ask a lawyer", "review": "🟡 Your decision", "info": "🟢 Good to know"}
 RISK_BADGE = {"high": "High risk", "medium": "Medium risk", "low": "Low risk"}
 
@@ -105,19 +113,7 @@ if page == "Audit log":
     st.stop()
 
 # ---------- Step 1: input ----------
-# Everything the user fills in sits inside one form, so nothing reloads until they press "Review contract".
 st.title("Review a contract")
-source = st.radio("Contract", ["Upload a file", "Paste text", "Try an example"], horizontal=True)
-is_sample = source == "Try an example"
-sample_name = ""
-if is_sample:
-    sample_name = st.selectbox(
-        "Example contract", list(SAMPLES),
-        help="Made-up contracts with typical risky clauses, so you can see how the review works "
-             "without uploading your own. They are also the test set used to measure the tool's accuracy.")
-    st.caption("A made-up contract for trying the tool. No real people or companies.")
-    with st.expander("Read the example contract"):
-        st.text(SAMPLES[sample_name]["text"])
 
 limit_msg = ""
 if providers and ss.reviews_run >= SESSION_LIMIT:
@@ -127,54 +123,91 @@ elif providers and reviews_today(con) >= DAILY_LIMIT:
 if limit_msg:
     st.warning(limit_msg)
 
-# No form here: ticking the box must refresh the page so the button can light up. That refresh is
-# instant because nothing heavy runs until "Review contract" is pressed (the file is read only then).
-c1, c2 = st.columns([3, 2])
-with c1:
-    up, pasted = None, ""
-    if source == "Upload a file":
-        up = st.file_uploader("PDF, DOCX or TXT", type=["pdf", "docx", "txt"])
-    elif source == "Paste text":
-        pasted = st.text_area("Paste the contract", height=200)
-with c2:
-    default_role = SAMPLES[sample_name]["role"] if is_sample else "tenant"
-    role = st.selectbox("I am…", list(ROLES), index=list(ROLES).index(default_role), format_func=lambda r: ROLES[r])
-    st.info(
-        "**Your contract stays private.**\n\n"
-        "- We remove names, addresses, emails, phone numbers and bank or ID numbers before the text is analyzed.\n"
-        "- Your contract is never saved. It's only kept while this page is open, and it's gone when you close it.\n"
-        "- We keep only anonymous statistics, like how many risky clauses were found.",
-        icon="🔒")
-consent = True
-if providers and not is_sample:
-    consent = st.checkbox(
-        f"I understand this is not legal advice, and that the contract, with personal details removed, "
-        f"is sent to an AI service ({providers[0].name}) for analysis.")
+PRIVACY_NOTICE = (
+    "**Your contract stays private.**\n\n"
+    "- We remove names, addresses, emails, phone numbers and bank or ID numbers before the text is analyzed.\n"
+    "- Your contract is never saved. It's only kept while this page is open, and it's gone when you close it.\n"
+    "- We keep only anonymous statistics, like how many risky clauses were found."
+)
+CONSENT_LABEL = (
+    f"I understand this is not legal advice, and that the contract, with personal details removed, "
+    f"is sent to an AI service ({providers[0].name}) for analysis."
+    if providers else ""
+)
 
-has_document = is_sample or up is not None or bool(pasted.strip())
-submitted = st.button("Review contract", type="primary",
-                      disabled=not has_document or not consent or bool(limit_msg))
+# Client-side tabs switch instantly in the browser without a server round-trip.
+tab_upload, tab_paste, tab_sample = st.tabs(["Upload a file", "Paste text", "Try an example"])
 
-if submitted:
-    doc_name, text, problem = "", "", ""
-    if is_sample:
-        doc_name, text = sample_name, SAMPLES[sample_name]["text"]
-    elif up is not None:
+submitted_kind = ""
+submitted_role = "tenant"
+submitted_doc_name = ""
+submitted_text = ""
+submitted_problem = ""
+submitted_consent = True
+
+with tab_upload:
+    u1, u2 = st.columns([3, 2])
+    with u1:
+        up = st.file_uploader("PDF, DOCX or TXT", type=["pdf", "docx", "txt"], key="upload_file")
+    with u2:
+        role_up = st.selectbox("I am…", list(ROLES), format_func=lambda r: ROLES[r], key="role_upload")
+        st.info(PRIVACY_NOTICE, icon="🔒")
+    consent_up = st.checkbox(CONSENT_LABEL, key="consent_upload") if providers else True
+    if st.button(
+        "Review contract", type="primary", key="rev_upload",
+        disabled=(up is None) or (not consent_up) or bool(limit_msg),
+    ):
+        submitted_kind, submitted_role, submitted_consent = "upload", role_up, consent_up
         try:
             with st.spinner("Reading the file…"):
-                doc_name, text = up.name, read_file(up.name, up.getvalue())
+                submitted_doc_name, submitted_text = up.name, read_file(up.name, up.getvalue())
         except ValueError as e:
-            problem = str(e)
+            submitted_problem = str(e)
         except Exception:
-            problem = "Couldn't read this file. If it's a PDF, try saving it again as PDF or DOCX, or paste the text."
-    else:
-        doc_name, text = "Pasted contract", pasted
+            submitted_problem = "Couldn't read this file. If it's a PDF, try saving it again as PDF or DOCX, or paste the text."
 
-    if problem:
-        st.error(problem)
-    elif not text.strip():
+with tab_paste:
+    p1, p2 = st.columns([3, 2])
+    with p1:
+        pasted = st.text_area("Paste the contract", height=200, key="paste_text")
+    with p2:
+        role_paste = st.selectbox("I am…", list(ROLES), format_func=lambda r: ROLES[r], key="role_paste")
+        st.info(PRIVACY_NOTICE, icon="🔒")
+    consent_paste = st.checkbox(CONSENT_LABEL, key="consent_paste") if providers else True
+    if st.button(
+        "Review contract", type="primary", key="rev_paste",
+        disabled=(not pasted.strip()) or (not consent_paste) or bool(limit_msg),
+    ):
+        submitted_kind, submitted_role, submitted_consent = "paste", role_paste, consent_paste
+        submitted_doc_name, submitted_text = "Pasted contract", pasted
+
+with tab_sample:
+    s1, s2 = st.columns([3, 2])
+    with s1:
+        sample_name = st.selectbox(
+            "Example contract", list(SAMPLES), key="sample_select",
+            help="Made-up contracts with typical risky clauses, so you can see how the review works "
+                 "without uploading your own. They are also the test set used to measure the tool's accuracy.")
+        st.caption("A made-up contract for trying the tool. No real people or companies.")
+        with st.expander("Read the example contract"):
+            st.text(SAMPLES[sample_name]["text"])
+    with s2:
+        default_role = SAMPLES[sample_name]["role"]
+        role_sample = st.selectbox(
+            "I am…", list(ROLES), index=list(ROLES).index(default_role),
+            format_func=lambda r: ROLES[r], key=f"role_sample_{sample_name}")
+        st.info(PRIVACY_NOTICE, icon="🔒")
+    if st.button("Review contract", type="primary", key="rev_sample", disabled=bool(limit_msg)):
+        submitted_kind, submitted_role, submitted_consent = "sample", role_sample, True
+        submitted_doc_name, submitted_text = sample_name, SAMPLES[sample_name]["text"]
+
+if submitted_kind:
+    is_sample = submitted_kind == "sample"
+    if submitted_problem:
+        st.error(submitted_problem)
+    elif not submitted_text.strip():
         st.error("Upload a contract or paste its text first." if not is_sample else "This example is empty.")
-    elif not consent:
+    elif not submitted_consent:
         st.error("Please tick the box confirming you understand this is not legal advice, then press Review again.")
     else:
         ss.reviews_run += 1
@@ -187,17 +220,17 @@ if submitted:
 
         with st.spinner("This usually takes 1–2 minutes. Very long contracts can take up to 4."):
             try:
-                review = analyze(text, role=role, progress=show_progress)
+                review = analyze(submitted_text, role=submitted_role, progress=show_progress)
             except (ProviderError, ValueError) as e:
                 bar.empty()
                 st.error(f"Review failed: {e}")
                 st.stop()
         bar.empty()
-        ss.review, ss.decisions, ss.doc_name, ss.role = review, {}, doc_name, role
+        ss.review, ss.decisions, ss.doc_name, ss.role = review, {}, submitted_doc_name, submitted_role
         # File names can contain people's names, so the audit log only keeps the kind of document.
-        log_name = (f"Sample: {doc_name}" if is_sample
-                    else ("Uploaded " + Path(doc_name).suffix if source == "Upload a file" else "Pasted text"))
-        ss.review_id = save_review(con, review, log_name, role)
+        log_name = (f"Sample: {submitted_doc_name}" if is_sample
+                    else ("Uploaded " + Path(submitted_doc_name).suffix if submitted_kind == "upload" else "Pasted text"))
+        ss.review_id = save_review(con, review, log_name, submitted_role)
 
 review = ss.review
 if not review:
