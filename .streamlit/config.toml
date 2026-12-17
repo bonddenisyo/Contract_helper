@@ -2,6 +2,9 @@
 headless = true
 maxUploadSize = 10   # MB; contracts are small, this prevents OOM abuse
 
+[client]
+toolbarMode = "minimal"
+
 [browser]
 gatherUsageStats = false
 

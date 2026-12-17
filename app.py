@@ -36,13 +36,12 @@ st.set_page_config(
     menu_items={"Get Help": None, "Report a bug": None, "About": None},
 )
 
-# Hide "Print", "Record a screencast", and the divider above them from the top-right menu
-# while keeping Rerun and Settings (Light/Dark theme).
+# Hide the top-right ⋮ menu (which only contains Print, Record screen, and Streamlit version in v1.68)
+# while leaving any separate header theme toggle untouched.
 st.markdown(
     """
     <style>
-    [data-testid="stMainMenuList"] [data-testid="stMainMenuDivider"],
-    [data-testid="stMainMenuList"] [data-testid="stMainMenuDivider"] ~ * {
+    #MainMenu, [data-testid="stMainMenu"] {
         display: none !important;
     }
     </style>
